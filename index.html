@@ -673,7 +673,7 @@ const S = {
 const total = p => ((p.baseRot + p.rot) % 360 + 360) % 360;
 const dims = p => (total(p) % 180 === 0 ? [p.w0, p.h0] : [p.h0, p.w0]);
 
-const APP_VERSION = "1.3.2";
+const APP_VERSION = "1.4.0";
 const viewport = $("#viewport"), pagesEl = $("#pages"), appEl = $("#app");
 $("#appVer").textContent = "Version " + APP_VERSION;
 const views = new Map();       // uid -> {el, pdfC, hlC, inkC, liveC, notesEl, key, task, visible}
@@ -750,18 +750,147 @@ async function addSource(bytes) {
 }
 
 /* Liest eine zuvor von PDF-vibe-viewer (früher „Randnotiz“) gespeicherte Ebene aus: entfernt die eingebrannten
-   Zeichnungs-Streams wieder und liefert die Annotationen als bearbeitbare Daten. */
+   Zeichnungs-Streams wieder und liefert die Annotationen als bearbeitbare Daten.
+   Zusätzlich werden Standard-Anmerkungen anderer Programme (Apple-Markup, Acrobat, Vorschau …) ausgelesen:
+   Stiftstriche, Textmarker, Unter-/Durchstreichungen, Formen, Textfelder und Kommentare. Sie werden aus der PDF
+   entfernt und als bearbeitbare Striche und Notizen übernommen (siehe foreignToLayer). */
+const FOREIGN = new Set(["Ink", "Highlight", "Underline", "StrikeOut", "Squiggly", "Square", "Circle", "Line", "Polygon", "PolyLine", "FreeText", "Text"]);
+function readForeignAnnots(doc, pg) {
+  const { PDFName, PDFArray, PDFRef, PDFDict, PDFNumber, PDFString, PDFHexString } = PDFLib;
+  const annots = pg.node.lookup(PDFName.of("Annots"));
+  if (!(annots instanceof PDFArray)) return [];
+  const num = v => v instanceof PDFNumber ? v.asNumber() : NaN;
+  const nums = (d, k) => { const a = d.lookup(PDFName.of(k)); return a instanceof PDFArray ? a.asArray().map(x => num(doc.context.lookup(x))) : null; };
+  const str = (d, k) => { const v = d.lookup(PDFName.of(k)); return v instanceof PDFString || v instanceof PDFHexString ? v.decodeText() : ""; };
+  const items = [], drop = new Set(), popups = new Set();
+  annots.asArray().forEach((ref, i) => {
+    const d = doc.context.lookup(ref);
+    if (!(d instanceof PDFDict)) return;
+    const sub = (d.lookup(PDFName.of("Subtype")) || "").toString().slice(1);
+    if (!FOREIGN.has(sub)) return;
+    if ((num(d.lookup(PDFName.of("F"))) | 0) & 2) return;                       // ausgeblendet: unverändert lassen
+    const it = { type: sub, rect: nums(d, "Rect"), color: nums(d, "C"), ca: num(d.lookup(PDFName.of("CA"))) };
+    const bs = d.lookup(PDFName.of("BS"));
+    it.w = bs instanceof PDFDict && !isNaN(num(bs.lookup(PDFName.of("W")))) ? num(bs.lookup(PDFName.of("W"))) : (nums(d, "Border") || [0, 0, 1])[2];
+    if (sub === "Ink") { const L = d.lookup(PDFName.of("InkList")); it.ink = L instanceof PDFArray ? L.asArray().map(x => { const a = doc.context.lookup(x); return a instanceof PDFArray ? a.asArray().map(y => num(doc.context.lookup(y))) : []; }) : []; }
+    if (["Highlight", "Underline", "StrikeOut", "Squiggly"].includes(sub)) it.quads = nums(d, "QuadPoints");
+    if (sub === "Line") it.line = nums(d, "L");
+    if (sub === "Polygon" || sub === "PolyLine") it.verts = nums(d, "Vertices");
+    if (sub === "FreeText" || sub === "Text") {
+      it.text = str(d, "Contents") || str(d, "RC").replace(/<[^>]+>/g, "");
+      const m = /([\d.]+)\s+Tf/.exec(str(d, "DA")); it.fs = m ? +m[1] : 0;
+      if (!it.text.trim()) return;                                               // leerer Kommentar: nicht übernehmen
+    }
+    if (!it.rect) return;
+    items.push(it); drop.add(i);
+    const pu = d.get(PDFName.of("Popup")); if (pu instanceof PDFRef) popups.add(pu.toString());
+    if (ref instanceof PDFRef) popups.add("parent:" + ref.toString());
+  });
+  if (!items.length) return [];
+  // übernommene Anmerkungen und ihre Kommentar-Popups aus der Seite entfernen
+  const arr = annots.asArray();
+  for (let k = arr.length - 1; k >= 0; k--) {
+    const ref = arr[k], d = doc.context.lookup(ref);
+    const parent = d instanceof PDFDict ? d.get(PDFName.of("Parent")) : null;
+    if (drop.has(k) || (ref instanceof PDFRef && popups.has(ref.toString())) || (parent instanceof PDFRef && popups.has("parent:" + parent.toString()))) annots.remove(k);
+  }
+  return items;
+}
+function pdfColor(c) {
+  if (!c || !c.length) return null;
+  let [r, g, b] = c.length === 1 ? [c[0], c[0], c[0]] : c.length === 4 ? [(1 - c[0]) * (1 - c[3]), (1 - c[1]) * (1 - c[3]), (1 - c[2]) * (1 - c[3])] : c;
+  return "#" + [r, g, b].map(v => Math.round(clamp(v, 0, 1) * 255).toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+/* Rohdaten (PDF-Koordinaten) → Striche und Notizen in Seitenkoordinaten der Ansicht */
+async function foreignToLayer(page, items) {
+  const pj = await S.sources[page.src].pdf.getPage(page.idx + 1);
+  const vp = pj.getViewport({ scale: 1, rotation: total(page) });
+  const V = (x, y) => vp.convertToViewportPoint(x, y);
+  const r2 = v => +v.toFixed(2);
+  const strokes = [], notes = [];
+  let count = 0;
+  const line = (pts, o) => { const p = []; pts.forEach(([x, y]) => { const [a, b] = V(x, y); p.push(r2(a), r2(b), .5); }); return { pr: false, ...o, p }; };
+  for (const it of items) {
+    const before = strokes.length + notes.length;
+    countIt: {
+    const col = pdfColor(it.color), ca = isNaN(it.ca) ? 1 : it.ca, w = Math.max(.5, it.w || 1);
+    if (it.type === "Ink") {
+      const hl = ca < .85 || w >= 8;                                             // halbtransparent oder sehr breit: Textmarker
+      it.ink.forEach(a => {
+        const pts = []; for (let k = 0; k + 1 < a.length; k += 2) pts.push([a[k], a[k + 1]]);
+        if (pts.length) strokes.push(line(pts, hl ? { t: "hl", c: col || "#FFE14D", w, o: ca < 1 ? ca : S.hl.o } : { t: "pen", c: col || "#1A2130", w: w / pf(.5) }));
+      });
+    } else if (it.quads) {
+      for (let k = 0; k + 7 < it.quads.length; k += 8) {
+        // Reihenfolge der Ecken ist je nach Programm verschieden: im PDF-Raum (Text läuft waagrecht) linke/rechte und
+        // obere/untere Ecken bestimmen, danach in die (evtl. gedrehte) Ansicht umrechnen
+        const q = it.quads.slice(k, k + 8), Q = [0, 1, 2, 3].map(j => [q[j * 2], q[j * 2 + 1]]);
+        const byX = [...Q].sort((u, v) => u[0] - v[0]);
+        const lft = byX.slice(0, 2).sort((u, v) => v[1] - u[1]).map(t => V(t[0], t[1])), rgt = byX.slice(2).sort((u, v) => v[1] - u[1]).map(t => V(t[0], t[1]));
+        const h = Math.hypot(lft[0][0] - lft[1][0], lft[0][1] - lft[1][1]);
+        const L = [(lft[0][0] + lft[1][0]) / 2, (lft[0][1] + lft[1][1]) / 2], R = [(rgt[0][0] + rgt[1][0]) / 2, (rgt[0][1] + rgt[1][1]) / 2];
+        const mk = (p1, p2, o) => ({ pr: false, sh: true, ...o, p: [r2(p1[0]), r2(p1[1]), .5, r2(p2[0]), r2(p2[1]), .5] });
+        if (it.type === "Highlight") strokes.push(mk(L, R, { t: "hl", c: col || "#FFE14D", w: r2(Math.max(4, h)), o: ca < 1 ? ca : S.hl.o }));
+        else {
+          const f = it.type === "StrikeOut" ? .5 : .92, hi = [lft[0], rgt[0]], lo = [lft[1], rgt[1]];
+          const y = (u, v) => [u[0] + (v[0] - u[0]) * f, u[1] + (v[1] - u[1]) * f];
+          strokes.push(mk(y(hi[0], lo[0]), y(hi[1], lo[1]), { t: "pen", c: col || "#1A2130", w: r2(Math.max(.8, h * .07) / pf(.5)) }));
+        }
+      }
+    } else if (it.type === "Square" || it.type === "Circle") {
+      if (!col) continue;                                                        // ohne Randfarbe unsichtbar
+      const [x0, y0, x1, y1] = it.rect, i = w / 2, pts = [];
+      if (it.type === "Square") pts.push([x0 + i, y0 + i], [x1 - i, y0 + i], [x1 - i, y1 - i], [x0 + i, y1 - i], [x0 + i, y0 + i]);
+      else { const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, rx = (x1 - x0) / 2 - i, ry = (y1 - y0) / 2 - i; for (let k = 0; k <= 48; k++) pts.push([cx + rx * Math.cos(k / 48 * 2 * Math.PI), cy + ry * Math.sin(k / 48 * 2 * Math.PI)]); }
+      strokes.push(line(pts, { t: "pen", c: col, w: w / pf(.5), sh: true }));
+    } else if (it.type === "Line" && it.line) {
+      if (!col) continue;
+      strokes.push(line([[it.line[0], it.line[1]], [it.line[2], it.line[3]]], { t: "pen", c: col, w: w / pf(.5), sh: true }));
+    } else if (it.verts) {
+      if (!col) continue;
+      const pts = []; for (let k = 0; k + 1 < it.verts.length; k += 2) pts.push([it.verts[k], it.verts[k + 1]]);
+      if (it.type === "Polygon" && pts.length) pts.push(pts[0]);
+      if (pts.length > 1) strokes.push(line(pts, { t: "pen", c: col, w: w / pf(.5), sh: true }));
+    } else if (it.text) {
+      const c = [V(it.rect[0], it.rect[1]), V(it.rect[2], it.rect[3])];
+      const x = Math.min(c[0][0], c[1][0]), y = Math.min(c[0][1], c[1][1]), bw = Math.abs(c[0][0] - c[1][0]);
+      const [W] = dims(page);
+      notes.push({ id: uid(), x: r2(clamp(x, 0, W - 40)), y: r2(Math.max(0, y)), w: r2(it.type === "Text" ? Math.min(200, W - x - 8 > 80 ? W - x - 8 : 160) : clamp(bw, 80, W - x)), text: it.text, fs: clamp(Math.round(it.fs || 10), 7, 28) });
+    }
+    }
+    if (strokes.length + notes.length > before) count++;
+  }
+  return { strokes, notes, count };
+}
+// Ältere Versionen ließen beim Speichern leere „q“/„Q“-Klammern um den Seiteninhalt zurück (unsichtbar, aber sie
+// sammelten sich bei jedem Speichern an). Paarweise vom Anfang und Ende entfernen.
+function stripWrapRemnants(doc, contents) {
+  const { PDFRef, PDFRawStream, decodePDFRawStream } = PDFLib;
+  const txt = ref => {
+    try {
+      const st = ref instanceof PDFRef ? doc.context.lookup(ref) : null;
+      if (!(st instanceof PDFRawStream) || st.contents.length > 64) return null;
+      return new TextDecoder().decode(decodePDFRawStream(st).decode()).trim();
+    } catch { return null; }
+  };
+  for (let guard = 0; guard < 50; guard++) {
+    const a = contents.asArray(); if (a.length < 3) return;
+    if (txt(a[0]) !== "q" || txt(a[a.length - 1]) !== "Q") return;
+    contents.remove(a.length - 1); contents.remove(0);
+  }
+}
 async function extractLayer(bytes) {
   const { PDFDocument, PDFName, PDFArray, PDFRef } = PDFLib;
   const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
   const key = PDFName.of(CONFIG.layerKey);
   const raw = doc.catalog.lookup(key);
-  if (!raw) return { clean: bytes, layer: null };
-  const meta = JSON.parse(raw.decodeText());
+  const meta = raw ? JSON.parse(raw.decodeText()) : null;
   const pages = doc.getPages();
-  const layer = [];
+  const layer = [], foreign = [];
+  let changed = !!raw;
   pages.forEach((pg, i) => {
-    const m = meta.pages && meta.pages[i];
+    try { foreign[i] = readForeignAnnots(doc, pg); if (foreign[i].length) changed = true; } catch (e) { console.warn("Anmerkungen nicht lesbar", e); foreign[i] = []; }
+    const m = meta && meta.pages && meta.pages[i];
     if (!m || !m.refs || !m.refs.length) { layer[i] = null; return; }
     const contents = pg.node.Contents();
     if (!(contents instanceof PDFArray)) { layer[i] = null; return; }
@@ -772,26 +901,49 @@ async function extractLayer(bytes) {
       const x = arr[k];
       if (x instanceof PDFRef && m.refs.includes(x.toString())) { contents.remove(k); doc.context.delete(x); }
     }
+    stripWrapRemnants(doc, contents);
     layer[i] = { strokes: m.strokes || [], notes: m.notes || [] };
   });
-  doc.catalog.delete(key);
+  if (!changed) return { clean: bytes, layer: null, foreign: null };
+  if (raw) doc.catalog.delete(key);
   const clean = await doc.save({ useObjectStreams: false });
-  return { clean, layer };
+  return { clean, layer: meta ? layer : null, foreign: foreign.some(f => f.length) ? foreign : null };
+}
+/* Seiten einer geladenen Quelle mit Ebene und übernommenen Anmerkungen füllen; liefert die Anzahl übernommener Anmerkungen */
+async function applyLayers(pages, layer, foreign) {
+  let n = 0;
+  for (let i = 0; i < pages.length; i++) {
+    const p = pages[i];
+    if (layer && layer[i]) { p.strokes = layer[i].strokes; p.notes = layer[i].notes; }
+    if (foreign && foreign[i] && foreign[i].length) {
+      try { const f = await foreignToLayer(p, foreign[i]); p.strokes.push(...f.strokes); p.notes.push(...f.notes); n += f.count; }
+      catch (e) { console.warn("Anmerkungen nicht übernommen", e); }
+    }
+  }
+  return n;
+}
+async function loadWithLayers(bytes) {
+  let clean = bytes, layer = null, foreign = null;
+  try { ({ clean, layer, foreign } = await extractLayer(bytes)); } catch (e) { console.warn("Ebene nicht lesbar", e); clean = bytes; }
+  const pages = await addSource(new Uint8Array(clean));
+  const imported = await applyLayers(pages, layer, foreign);
+  return { pages, restored: !!(layer && layer.some(Boolean)), imported };
+}
+function layerToast(r) {
+  if (r.imported) toast(`${r.imported} Anmerkung${r.imported === 1 ? "" : "en"} aus einem anderen Programm ${r.imported === 1 ? "ist" : "sind"} jetzt bearbeitbar.`);
+  else if (r.restored) toast("Markierungen und Notizen sind wieder bearbeitbar.");
 }
 
 async function openDocument(bytes, file) {
   bytes = new Uint8Array(bytes);
   busy("Dokument wird geöffnet …");
   try {
-    let clean = bytes, layer = null;
-    try { ({ clean, layer } = await extractLayer(bytes)); } catch (e) { console.warn("Ebene nicht lesbar", e); clean = bytes; }
     S.sources = {}; views.clear();
-    const pages = await addSource(clean);
-    if (layer) pages.forEach((p, i) => { if (layer[i]) { p.strokes = layer[i].strokes; p.notes = layer[i].notes; } });
+    const lr = await loadWithLayers(bytes), pages = lr.pages;
     S.pages = pages; S.file = file; S.undo = []; S.redo = []; S.sel.clear(); S.cur = 0;
     setDirty(false);
     buildAll(); fitWidth(); viewport.scrollTop = 0; S.needFit = S.home;
-    if (layer && layer.some(Boolean)) toast("Markierungen und Notizen sind wieder bearbeitbar.");
+    layerToast(lr);
     return true;
   } catch (e) {
     console.error(e);
@@ -803,12 +955,12 @@ async function openDocument(bytes, file) {
 async function insertPdf(bytes, label) {
   busy("Seiten werden eingefügt …");
   try {
-    const newPages = await addSource(new Uint8Array(bytes));
+    const lr = await loadWithLayers(new Uint8Array(bytes)), newPages = lr.pages;
     pushUndo();
     const at = insertionIndex();
     S.pages.splice(at, 0, ...newPages);
     buildAll(); setDirty(true);
-    toast(`${newPages.length} Seite${newPages.length === 1 ? "" : "n"} aus „${label}“ eingefügt.`);
+    toast(`${newPages.length} Seite${newPages.length === 1 ? "" : "n"} aus „${label}“ eingefügt.` + (lr.imported || lr.restored ? " Markierungen und Notizen sind bearbeitbar." : ""));
     scrollToPage(at);
   } catch (e) { console.error(e); toast("Diese PDF konnte nicht eingefügt werden.", true); }
   finally { busy(); }
@@ -1893,8 +2045,10 @@ async function buildPdf() {
       const vp = pj.getViewport({ scale: 1, rotation: rot });
       const T = (x, y) => vp.convertToPdfPoint(x, y);
       // vorhandenen Seiteninhalt kapseln, damit Transformationen der Vorlage die Zeichnung nicht verschieben
+      let orig = new Set();
       try {
         pg.node.normalize();
+        const c0 = pg.node.Contents(); if (c0 && c0.asArray) orig = new Set(c0.asArray().map(String));
         const qa = out.context.register(out.context.contentStream([PDFLib.pushGraphicsState()]));
         const qb = out.context.register(out.context.contentStream([PDFLib.popGraphicsState()]));
         if (pg.node.wrapContentStreams(qa, qb)) m.refs.push(qa.toString(), qb.toString());
@@ -1938,7 +2092,11 @@ async function buildPdf() {
           });
         }
       }
-      if (pg.contentStreamRef) m.refs.push(pg.contentStreamRef.toString());
+      // alle neu hinzugekommenen Inhaltsteile merken (auch die Klammern, die pdf-lib beim Zeichnen selbst einfügt),
+      // damit sie beim erneuten Öffnen vollständig entfernt werden
+      const c1 = pg.node.Contents();
+      if (c1 && c1.asArray) m.refs = c1.asArray().map(String).filter(r => !orig.has(r));
+      else if (pg.contentStreamRef) m.refs.push(pg.contentStreamRef.toString());
     }
     meta.pages.push(m);
   }
@@ -2081,6 +2239,72 @@ async function removeRecent(id) {
   Files.st.recents = Files.st.recents.filter(x => x !== r); forgetData(r);
   await Files.persist(); renderHome();
 }
+
+/* ---------- Sitzung: geöffnetes Dokument im Hintergrund sichern ----------
+   iPadOS beendet Web-Apps im Hintergrund nach einer Weile. Damit dabei nichts verloren geht, liegt das geöffnete
+   Dokument samt allen (auch ungespeicherten) Markierungen, Notizen und Seitenänderungen laufend in der App
+   (IndexedDB). Beim nächsten Start wird es genau so wiederhergestellt. Die PDF-Quellen werden nur einmal
+   geschrieben, danach nur noch die kleinen Seitendaten. */
+const Session = {
+  ready: false, t: null, savedSrc: new Set(), busy: null,
+  schedule(ms = 700) { if (!this.ready) return; clearTimeout(this.t); this.t = setTimeout(() => this.save(), ms); },
+  async save() {
+    clearTimeout(this.t);
+    if (!this.ready || !S.pages.length) return;
+    if (this.busy) { await this.busy; }
+    this.busy = (async () => {
+      try {
+        const ids = [...new Set(S.pages.map(p => p.src))];
+        for (const id of ids) if (!this.savedSrc.has(id)) { await IDB.set("sess:src:" + id, S.sources[id].bytes); this.savedSrc.add(id); }
+        const f = S.file || {};
+        const prev = await IDB.get("sess:meta").catch(() => null);
+        await IDB.set("sess:meta", {
+          v: 1, at: Date.now(), dirty: !!S.dirty, home: !!S.home, cur: S.cur, scale: S.scale,
+          sx: viewport.scrollLeft, sy: viewport.scrollTop, src: ids,
+          file: { name: f.name, origin: f.origin, path: f.path, desktop: f.desktop, recentId: f.recentId, hasHandle: !!f.handle },
+          pages: S.pages.map(p => ({ uid: p.uid, src: p.src, idx: p.idx, baseRot: p.baseRot, rot: p.rot, w0: p.w0, h0: p.h0, strokes: p.strokes, notes: p.notes }))
+        });
+        if (f.handle) await IDB.set("sess:h", f.handle).catch(() => {});
+        // nicht mehr benötigte Quellen löschen
+        if (prev && prev.src) for (const id of prev.src) if (!ids.includes(id)) { IDB.del("sess:src:" + id).catch(() => {}); this.savedSrc.delete(id); }
+      } catch (e) { console.warn("Sitzung nicht gesichert", e); }
+    })();
+    await this.busy; this.busy = null;
+  },
+  async restore() {
+    try {
+      const m = await IDB.get("sess:meta");
+      if (!m || !m.pages || !m.pages.length) return false;
+      busy("Dokument wird wiederhergestellt …");
+      const sources = {};
+      for (const id of m.src) {
+        const bytes = await IDB.get("sess:src:" + id);
+        if (!bytes) throw new Error("Quelle fehlt");
+        const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(bytes).slice(), ...PDFJS_OPTS }).promise;
+        sources[id] = { bytes: new Uint8Array(bytes), pdf, lib: null };
+        this.savedSrc.add(id);
+      }
+      const file = { ...m.file };
+      if (file.hasHandle) file.handle = await IDB.get("sess:h").catch(() => null) || undefined;
+      delete file.hasHandle;
+      S.sources = sources; views.clear();
+      S.pages = m.pages; S.file = file; S.undo = []; S.redo = []; S.sel.clear(); S.cur = m.cur || 0;
+      buildAll(); S.scale = m.scale || S.scale; layout();
+      setDirty(!!m.dirty);
+      showHome(!!m.home);
+      requestAnimationFrame(() => { viewport.scrollLeft = m.sx || 0; viewport.scrollTop = m.sy || 0; });
+      if (m.dirty) toast("Deine letzte Bearbeitung wurde wiederhergestellt. Noch nicht als Datei gespeichert.");
+      return true;
+    } catch (e) {
+      console.warn("Sitzung nicht wiederherstellbar", e);
+      return false;
+    } finally { busy(); }
+  }
+};
+// beim Wechsel in den Hintergrund sofort sichern (danach kann iPadOS die App jederzeit beenden)
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") Session.save(); });
+addEventListener("pagehide", () => Session.save());
+viewport.addEventListener("scroll", () => Session.schedule(1500), { passive: true });
 
 /* ---------- Öffnen ---------- */
 async function openFile(bytes, file) {
@@ -2253,7 +2477,7 @@ async function download(askName = true) {
         title: "PDF sichern",
         html: `<p>„${escapeHtml(name)}“ ist bereit. Tippe auf „In Dateien sichern“ und wähle im Teilen-Menü den Speicherort, z. B. iCloud Drive oder OneDrive.</p>`,
         buttons: [{ label: "Abbrechen", value: null }, { label: "In Dateien sichern", primary: true,
-          value: () => navigator.share({ files: [file], title: name }).then(() => "ok", e => e && e.name === "AbortError" ? "abort" : "error:" + (e && e.message)) }]
+          value: () => navigator.share({ files: [file] }).then(() => "ok", e => e && e.name === "AbortError" ? "abort" : "error:" + (e && e.message)) }]
       });
       if (r === "ok") {
         if (S.file && S.file.origin !== "sample") S.file.origin = "local";
@@ -2668,7 +2892,7 @@ function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;
    Oberfläche
    ===================================================================== */
 function setDirty(v, label) {
-  S.dirty = v;
+  S.dirty = v; Session.schedule();
   const dot = v ? "dirty" : (label ? "saved" : "");
   const f = S.file || {};
   const where = !S.pages.length ? "" : f.origin === "local" ? (f.path ? shortDir(f.path) : f.handle ? "Auf dem Gerät" : "Kopie in der App")
@@ -3001,9 +3225,14 @@ registerOffline();
   catch (e) { toast("pdf.js konnte nicht geladen werden. Starte die App über einen Webserver oder die PDF-vibe-viewer.exe, nicht per Doppelklick auf index.html.", true); return; }
   if (DESKTOP) { const beat = () => desktopApi("/__api/ping").catch(() => {}); beat(); setInterval(beat, 10000); }
   await Files.load();
+  try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
+  const restored = await Session.restore();
+  Session.ready = true;
+  if (restored && S.dirty) Session.schedule();
   if ("launchQueue" in window && !DESKTOP) {   // Web-App: „Öffnen mit ▸ PDF-vibe-viewer“
     launchQueue.setConsumer(async params => {
       const h = params.files && params.files[0]; if (!h) return;
+      if (!(await confirmDiscard())) return;                          // wiederhergestellte Bearbeitung nicht stillschweigend ersetzen
       const f = await h.getFile(); await openFile(await f.arrayBuffer(), { name: f.name, origin: "local", handle: h });
     });
   }
@@ -3013,11 +3242,12 @@ registerOffline();
       if (r.status === 200) {
         const name = decodeURIComponent(r.headers.get("X-Filename") || "Dokument.pdf");
         const path = decodeURIComponent(r.headers.get("X-Path") || "");
-        if (await openFile(await r.arrayBuffer(), { name, origin: "local", desktop: true, path: path || undefined })) return;
+        if (await confirmDiscard() && await openFile(await r.arrayBuffer(), { name, origin: "local", desktop: true, path: path || undefined })) return;
       }
     } catch (e) { toast("Die Datei konnte nicht geöffnet werden: " + e.message, true); }
   }
   if (!S.pages.length) showHome(true);
+  else if (!restored) Session.schedule(0);
 })();
 </script>
 
